@@ -3,6 +3,12 @@ docker exec -it kafka bash
 // topic for the row data 
 kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_raw --partitions 3  --replication-factor 1
 
-kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_processed --partitions 3 --replication-factor 1
+kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_admissions --partitions 2 --replication-factor 1
+
+kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_transfers --partitions 2 --replication-factor 1
+
+kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_icu --partitions 2 --replication-factor 1
+
+kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_dlq --partitions 2 --replication-factor 1
 
 docker compose exec kafka kafka-topics --bootstrap-server kafka:29092 --list
