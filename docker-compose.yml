@@ -91,9 +91,34 @@ services:
       kafka:
         condition: service_healthy
 
+  # Operational and dashboard store. The initial schema runs only when pgdata
+  # is new; it is mounted read-only so containers cannot change it.
+  postgres:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: hospital-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      TZ: UTC
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   spark-master:
     <<: *spark
     container_name: spark-master
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 # Named volumes
 volumes:
