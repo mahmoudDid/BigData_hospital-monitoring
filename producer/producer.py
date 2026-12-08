@@ -32,11 +32,7 @@ def convert(function, text):
 
 
 def load_rows(path):
-    """
-    CSV -> list of dicts with real types (empty cell -> None).
-    A row without a valid event_time or subject_id is skipped with a warning:
-    event_time drives the replay, subject_id is the Kafka key.
-    """
+    
     rows, skipped = [], 0
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
