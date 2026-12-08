@@ -1,30 +1,35 @@
-# Spark image = official Spark + the 5 jars needed to read Kafka and write PostgreSQL
+# Each stream has its own local Spark driver, CPU allocation and checkpoint.
 x-spark: &spark
-  image: hospital-spark:${SPARK_VERSION}
   build:
-    context: .
+    context: ./spark
     dockerfile_inline: |
       FROM apache/spark:${SPARK_VERSION}
       USER root
-      ADD --chmod=644 https://repo1.maven.org/maven2/org/apache/spark/spark-sql-kafka-0-10_2.12/${SPARK_VERSION}/spark-sql-kafka-0-10_2.12-${SPARK_VERSION}.jar /opt/spark/jars/
-      ADD --chmod=644 https://repo1.maven.org/maven2/org/apache/spark/spark-token-provider-kafka-0-10_2.12/${SPARK_VERSION}/spark-token-provider-kafka-0-10_2.12-${SPARK_VERSION}.jar /opt/spark/jars/
-      ADD --chmod=644 https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar /opt/spark/jars/
-      ADD --chmod=644 https://repo1.maven.org/maven2/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar /opt/spark/jars/
-      ADD --chmod=644 https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar /opt/spark/jars/
+      ADD --chmod=644 https://repo.maven.apache.org/maven2/org/apache/spark/spark-sql-kafka-0-10_2.12/${SPARK_VERSION}/spark-sql-kafka-0-10_2.12-${SPARK_VERSION}.jar /opt/spark/jars/
+      ADD --chmod=644 https://repo.maven.apache.org/maven2/org/apache/spark/spark-token-provider-kafka-0-10_2.12/${SPARK_VERSION}/spark-token-provider-kafka-0-10_2.12-${SPARK_VERSION}.jar /opt/spark/jars/
+      ADD --chmod=644 https://repo.maven.apache.org/maven2/org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar /opt/spark/jars/
+      ADD --chmod=644 https://repo.maven.apache.org/maven2/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar /opt/spark/jars/
+      RUN apt-get update && apt-get install -y --no-install-recommends python3-psycopg2 && rm -rf /var/lib/apt/lists/*
       RUN mkdir -p /opt/spark-apps/checkpoints && chown -R spark:spark /opt/spark-apps
       USER spark
-  volumes:
-    - ./spark:/opt/spark-apps/spark
-    - spark_checkpoints:/opt/spark-apps/checkpoints
-
-# Same settings for every worker; each one gets the resources set in .env
-x-spark-worker: &spark-worker
-  command: "/opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077"
+  entrypoint: ["/opt/spark/bin/spark-submit", "--master", "local[${SPARK_WORKER_CORES}]", "--driver-memory", "${SPARK_WORKER_MEMORY}", "--conf", "spark.sql.shuffle.partitions=${SPARK_WORKER_CORES}"]
   environment:
-    SPARK_WORKER_CORES: ${SPARK_WORKER_CORES}
-    SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY}
+    KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    PGHOST: postgres
+    PGPORT: "5432"
+    PGDATABASE: ${POSTGRES_DB}
+    PGUSER: ${POSTGRES_USER}
+    PGPASSWORD: ${POSTGRES_PASSWORD}
+    TZ: UTC
+  volumes:
+    - ./spark:/opt/spark-apps/spark:ro
+    - spark_checkpoints:/opt/spark-apps/checkpoints
+  restart: on-failure
   depends_on:
-    - spark-master
+    kafka-topics:
+      condition: service_completed_successfully
+    streaming-schema:
+      condition: service_completed_successfully
 
 services:
   kafka:
@@ -61,6 +66,19 @@ services:
       retries: 12
       start_period: 30s
 
+  kafka-topics:
+    image: confluentinc/cp-kafka:${KAFKA_VERSION}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic hospital_raw --partitions 3 --replication-factor 1
+        for topic in hospital_admissions hospital_transfers hospital_icu hospital_dlq; do
+          kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 2 --replication-factor 1
+        done
+
   nifi:
     image: apache/nifi:${NIFI_VERSION}
     container_name: nifi
@@ -74,8 +92,8 @@ services:
     volumes:
       - nifi_conf:/opt/nifi/nifi-current/conf
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-topics:
+        condition: service_completed_successfully
 
   # Kafdrop UI: http://localhost:9001
   kafdrop:
@@ -91,8 +109,7 @@ services:
       kafka:
         condition: service_healthy
 
-  # Operational and dashboard store. The initial schema runs only when pgdata
-  # is new; it is mounted read-only so containers cannot change it.
+  # The streaming-schema service prepares both new and existing volumes.
   postgres:
     image: postgres:${POSTGRES_VERSION}
     container_name: hospital-postgres
@@ -105,20 +122,35 @@ services:
       TZ: UTC
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 10s
 
-  spark-master:
-    <<: *spark
-    container_name: spark-master
+  streaming-schema:
+    image: postgres:${POSTGRES_VERSION}
     depends_on:
       postgres:
         condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB}
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./database/bid data db.sql:/hospital.sql:ro
+      - ./database/streaming.sql:/schema.sql:ro
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "/hospital.sql", "-f", "/schema.sql"]
+
+  spark-archive:
+    <<: *spark
+    command: ["/opt/spark-apps/spark/store_nifi_events.py"]
+
+  spark-analytics:
+    <<: *spark
+    command: ["/opt/spark-apps/spark/stream_analytics.py"]
 
 # Named volumes
 volumes:
