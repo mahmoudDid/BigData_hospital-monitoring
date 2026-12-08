@@ -146,23 +146,6 @@ def normalize_message(cursor, topic, partition, offset, payload):
     """, (topic, partition, offset))
 
 
-def backfill_archive():
-    """Load messages saved by the earlier archive-only job, including expired Kafka data."""
-    with closing(psycopg2.connect("")) as connection:
-        while True:
-            with connection, connection.cursor() as cursor:
-                cursor.execute("""
-                    SELECT kafka_topic, kafka_partition, kafka_offset, payload FROM nifi_raw_event
-                    WHERE normalized_at IS NULL ORDER BY kafka_topic, kafka_partition, kafka_offset
-                    LIMIT 100 FOR UPDATE
-                """)
-                messages = cursor.fetchall()
-                if not messages:
-                    return
-                for message in messages:
-                    normalize_message(cursor, *message)
-
-
 def store_batch(batch, _batch_id):
     with closing(psycopg2.connect("")) as connection:
         with connection, connection.cursor() as cursor:
@@ -180,7 +163,6 @@ def store_batch(batch, _batch_id):
 
 
 def main():
-    backfill_archive()
     spark = SparkSession.builder.appName("StoreNiFiEvents").getOrCreate()
     try:
         kafka = (
